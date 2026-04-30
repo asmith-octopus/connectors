@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/iceberg-go"
+	icebergcatalog "github.com/apache/iceberg-go/catalog"
+	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -34,23 +38,6 @@ const (
 	polarisClientID      = "root"
 	polarisClientSecret  = "s3cr3t"
 )
-
-// TestMain resolves PYTHON_PATH from the iceberg-ctl Poetry venv if it isn't
-// already set, so `go test` works without extra env wrangling. The Docker
-// image sets PYTHON_PATH explicitly; this is just for local runs.
-func TestMain(m *testing.M) {
-	if _, ok := os.LookupEnv("PYTHON_PATH"); !ok {
-		cmd := exec.Command("poetry", "env", "info", "--path")
-		cmd.Dir = "iceberg-ctl"
-		if out, err := cmd.Output(); err == nil {
-			venv := strings.TrimSpace(string(out))
-			if venv != "" {
-				os.Setenv("PYTHON_PATH", venv+"/bin/python")
-			}
-		}
-	}
-	os.Exit(m.Run())
-}
 
 func TestSpec(t *testing.T) {
 	if testing.Short() {
@@ -72,7 +59,6 @@ func TestIntegration(t *testing.T) {
 		t.Skip()
 	}
 
-	// Start the Iceberg REST catalog (+ PostgreSQL).
 	require.NoError(t, exec.Command("docker", "compose", "-f", "docker-compose.yaml", "up", "--wait").Run())
 	t.Cleanup(func() {
 		exec.Command("docker", "compose", "-f", "docker-compose.yaml", "down", "-v").Run()
@@ -128,39 +114,52 @@ func TestIntegration(t *testing.T) {
 	//})
 }
 
-// runTimestampOverflowRegression reproduces the deel/prod/.../profile failure
-// where iceberg_ctl `append_files` aborts with `OverflowError: date value out
-// of range`: pyiceberg reads the parquet column's min/max stats through
-// pyarrow, which materializes a Python `datetime` capped at MAXYEAR=9999.
-// Iceberg's INT64-micros encoding admits much wider years; the input value
-// here normalizes to UTC year 10000.
+// runTimestampOverflowRegression reproduces a production failure observed at
+// deel/prod/.../profile, where appending parquet files to an Iceberg table
+// failed with `OverflowError: date value out of range`. That error came from
+// pyarrow materializing a timestamp's min/max statistic through Python
+// `datetime`, which is bounded at year 9999, even though Iceberg's
+// int64-micros encoding can represent ~±292,277 years from epoch.
+//
+// On the iceberg-go path the same value should round-trip without crashing,
+// since stats are read as plain int64 micros and never pass through Python
+// `datetime`.
 func runTimestampOverflowRegression(t *testing.T, cfg config) {
 	ctx := context.Background()
+
+	cat, err := newCatalog(ctx, cfg, NestedLocationStyle)
+	require.NoError(t, err)
 
 	const (
 		namespace = "tests"
 		table     = "ts_overflow_regression"
 	)
-	fqn := namespace + "." + table
+	tableIdent := icebergtable.Identifier{namespace, table}
 
-	// Tolerate leftovers from a prior run.
-	_, _ = runIcebergctl(ctx, &cfg, "drop-table", fqn)
-	if _, err := runIcebergctl(ctx, &cfg, "create-namespace", namespace); err != nil &&
-		!strings.Contains(err.Error(), "already exists") &&
-		!strings.Contains(err.Error(), "AlreadyExists") {
+	// Tolerate leftovers from a prior run of this test.
+	_ = cat.cat.DropTable(ctx, tableIdent)
+	if err := cat.createNamespace(ctx, namespace); err != nil &&
+		!errors.Is(err, icebergcatalog.ErrNamespaceAlreadyExists) {
 		t.Fatalf("create-namespace: %v", err)
 	}
 
-	tblLocation := tablePath(cfg.Bucket, cfg.Prefix, namespace, table, NestedLocationStyle)
-
-	tcJson, err := json.Marshal(tableCreate{
-		Location: tblLocation,
-		Fields: []existingIcebergColumn{
-			{Name: "ts", Nullable: true, Type: icebergTypeTimestamptz},
-		},
+	schema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID:       1,
+		Name:     "ts",
+		Type:     iceberg.PrimitiveTypes.TimestampTz,
+		Required: false,
 	})
+
+	nameMappingJSON, err := json.Marshal(schema.NameMapping())
 	require.NoError(t, err)
-	_, err = runIcebergctl(ctx, &cfg, "create-table", fqn, string(tcJson))
+
+	tblLocation := tablePath(cfg.Bucket, cfg.Prefix, namespace, table, NestedLocationStyle)
+	_, err = cat.cat.CreateTable(ctx, tableIdent, schema,
+		icebergcatalog.WithLocation(tblLocation),
+		icebergcatalog.WithProperties(iceberg.Properties{
+			icebergtable.DefaultNameMappingKey: string(nameMappingJSON),
+		}),
+	)
 	require.NoError(t, err)
 
 	// "9999-12-31T23:59:59-14:00" normalizes to UTC year 10000.
@@ -184,7 +183,7 @@ func runTimestampOverflowRegression(t *testing.T, cfg config) {
 
 	s3client := s3.New(s3.Options{
 		Region:       cfg.Region,
-		Credentials:  credentials.NewStaticCredentialsProvider(cfg.AWSAccessKeyID, cfg.AWSSecretAccessKey, ""),
+		Credentials:  credentials.NewStaticCredentialsProvider(strVal(cfg.AWSAccessKeyID), strVal(cfg.AWSSecretAccessKey), ""),
 		BaseEndpoint: aws.String(cfg.S3Endpoint),
 		UsePathStyle: true,
 	})
@@ -195,14 +194,15 @@ func runTimestampOverflowRegression(t *testing.T, cfg config) {
 	})
 	require.NoError(t, err)
 
-	_, err = runIcebergctl(ctx, &cfg, "append-files",
+	// Regression assertion: a value Iceberg's spec admits must not crash
+	// the append. On the prior pyiceberg path this raised OverflowError.
+	require.NoError(t, cat.appendFiles(ctx,
 		"acmeCo/tests/regression",
-		fqn,
+		tableIdent,
+		[]string{s3Path},
 		"",
 		"deadbeefdeadbeef",
-		s3Path,
-	)
-	require.NoError(t, err, "append-files should accept a timestamp within Iceberg's range")
+	))
 }
 
 // runDateOverflowRegression is the date analog of
@@ -213,29 +213,39 @@ func runTimestampOverflowRegression(t *testing.T, cfg config) {
 func runDateOverflowRegression(t *testing.T, cfg config) {
 	ctx := context.Background()
 
+	cat, err := newCatalog(ctx, cfg, NestedLocationStyle)
+	require.NoError(t, err)
+
 	const (
 		namespace = "tests"
 		table     = "date_overflow_regression"
 	)
-	fqn := namespace + "." + table
+	tableIdent := icebergtable.Identifier{namespace, table}
 
-	_, _ = runIcebergctl(ctx, &cfg, "drop-table", fqn)
-	if _, err := runIcebergctl(ctx, &cfg, "create-namespace", namespace); err != nil &&
-		!strings.Contains(err.Error(), "already exists") &&
-		!strings.Contains(err.Error(), "AlreadyExists") {
+	// Tolerate leftovers from a prior run of this test.
+	_ = cat.cat.DropTable(ctx, tableIdent)
+	if err := cat.createNamespace(ctx, namespace); err != nil &&
+		!errors.Is(err, icebergcatalog.ErrNamespaceAlreadyExists) {
 		t.Fatalf("create-namespace: %v", err)
 	}
 
-	tblLocation := tablePath(cfg.Bucket, cfg.Prefix, namespace, table, NestedLocationStyle)
-
-	tcJson, err := json.Marshal(tableCreate{
-		Location: tblLocation,
-		Fields: []existingIcebergColumn{
-			{Name: "d", Nullable: true, Type: icebergTypeDate},
-		},
+	schema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID:       1,
+		Name:     "d",
+		Type:     iceberg.PrimitiveTypes.Date,
+		Required: false,
 	})
+
+	nameMappingJSON, err := json.Marshal(schema.NameMapping())
 	require.NoError(t, err)
-	_, err = runIcebergctl(ctx, &cfg, "create-table", fqn, string(tcJson))
+
+	tblLocation := tablePath(cfg.Bucket, cfg.Prefix, namespace, table, NestedLocationStyle)
+	_, err = cat.cat.CreateTable(ctx, tableIdent, schema,
+		icebergcatalog.WithLocation(tblLocation),
+		icebergcatalog.WithProperties(iceberg.Properties{
+			icebergtable.DefaultNameMappingKey: string(nameMappingJSON),
+		}),
+	)
 	require.NoError(t, err)
 
 	parquetPath := filepath.Join(t.TempDir(), "data.parquet")
@@ -258,7 +268,7 @@ func runDateOverflowRegression(t *testing.T, cfg config) {
 
 	s3client := s3.New(s3.Options{
 		Region:       cfg.Region,
-		Credentials:  credentials.NewStaticCredentialsProvider(cfg.AWSAccessKeyID, cfg.AWSSecretAccessKey, ""),
+		Credentials:  credentials.NewStaticCredentialsProvider(strVal(cfg.AWSAccessKeyID), strVal(cfg.AWSSecretAccessKey), ""),
 		BaseEndpoint: aws.String(cfg.S3Endpoint),
 		UsePathStyle: true,
 	})
@@ -269,14 +279,13 @@ func runDateOverflowRegression(t *testing.T, cfg config) {
 	})
 	require.NoError(t, err)
 
-	_, err = runIcebergctl(ctx, &cfg, "append-files",
+	require.NoError(t, cat.appendFiles(ctx,
 		"acmeCo/tests/regression",
-		fqn,
+		tableIdent,
+		[]string{s3Path},
 		"",
 		"deadbeefdeadbeef",
-		s3Path,
-	)
-	require.NoError(t, err, "append-files should accept a date within Iceberg's range")
+	))
 }
 
 
@@ -300,7 +309,7 @@ func createTestBucket(t *testing.T, cfg config) {
 	ctx := context.Background()
 	client := s3.New(s3.Options{
 		Region:       cfg.Region,
-		Credentials:  credentials.NewStaticCredentialsProvider(cfg.AWSAccessKeyID, cfg.AWSSecretAccessKey, ""),
+		Credentials:  credentials.NewStaticCredentialsProvider(strVal(cfg.AWSAccessKeyID), strVal(cfg.AWSSecretAccessKey), ""),
 		BaseEndpoint: aws.String(cfg.S3Endpoint),
 		UsePathStyle: true,
 	})
