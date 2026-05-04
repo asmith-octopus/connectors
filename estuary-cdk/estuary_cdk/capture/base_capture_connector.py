@@ -28,6 +28,7 @@ from ..utils import format_error_message, get_running_tasks_info, sort_dict
 from . import Request, Response, Task, request, response
 from ._emit import emit_bytes
 from .common import _ConnectorState
+from .transactor import Transactor
 
 # Default encryption service URL, can be overridden via ENCRYPTION_URL environment variable
 # for local testing with docker gateway addresses like http://172.18.0.1:port
@@ -57,6 +58,12 @@ class BaseCaptureConnector(
     metaclass=abc.ABCMeta,
 ):
     output: BinaryIO = sys.stdout.buffer
+
+    _transactor: Transactor | None = None
+    """Set on `open` when the capture has at least one binding requiring
+    Flow's explicit Acknowledge protocol. Forwards Acknowledge messages from
+    Flow to the capture's Tasks so webhook checkpoints can block until
+    persistence is confirmed."""
 
     @abc.abstractmethod
     async def spec(self, log: FlowLogger, _: request.Spec) -> ConnectorSpec:
@@ -108,7 +115,8 @@ class BaseCaptureConnector(
         return None # No-op by default.
 
     async def acknowledge(self, acknowledge: request.Acknowledge) -> None:
-        return None  # No-op.
+        if self._transactor is not None:
+            self._transactor.deliver_ack(acknowledge.checkpoints)
 
     async def handle(
         self,
@@ -140,6 +148,11 @@ class BaseCaptureConnector(
 
             opened, capture = await self.open(log, open)
             await self._emit(Response(opened=opened))
+
+            # Constructed only when at least one binding requires explicit ACKs so
+            # non-webhook captures keep the simpler fire-and-forget checkpoint path.
+            if opened.explicitAcknowledgements:
+                self._transactor = Transactor(self.output)
 
             stopping = Task.Stopping()
 
@@ -233,6 +246,7 @@ class BaseCaptureConnector(
                         self.output,
                         stopping,
                         tg,
+                        self._transactor,
                     )
                     log.event.status("Capture started")
                     await capture(task)

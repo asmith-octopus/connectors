@@ -24,6 +24,7 @@ from ..flow import (
 from ..pydantic_polyfill import GenericModel
 from . import request, response
 from ._emit import emit_from_buffer
+from .transactor import Transactor
 
 
 class Request(GenericModel, Generic[EndpointConfig, ResourceConfig, ConnectorState]):
@@ -102,6 +103,19 @@ class Task:
 
     stopping: Stopping
 
+    transactor: Transactor | None
+    """Shared Transactor that coordinates stdout writes and Acknowledge pairing.
+    Only constructed when at least one binding requires Flow's explicit
+    Acknowledge protocol. When None, checkpoints emit directly without ACK
+    tracking."""
+
+    requires_ack: bool
+    """When True, checkpoint() blocks until Flow acknowledges the emitted
+    checkpoint. Set on the webhook server's Task so handlers only return HTTP
+    200 after Flow has durably persisted captured documents. Inherited by
+    children via spawn_child, which is what gives per-binding webhook child
+    Tasks ACK-blocking behavior automatically."""
+
     _buffer: tempfile.SpooledTemporaryFile
     _hasher: xxhash.xxh3_128
     _name: str
@@ -120,6 +134,8 @@ class Task:
         output: BinaryIO,
         stopping: Stopping,
         tg: asyncio.TaskGroup,
+        transactor: Transactor | None = None,
+        requires_ack: bool = False,
     ):
         self._buffer = tempfile.SpooledTemporaryFile(max_size=self.MAX_BUFFER_MEM)
         self._hasher = xxhash.xxh3_128()
@@ -129,6 +145,8 @@ class Task:
         self.log = log
         self.connector_status = connector_status
         self.stopping = stopping
+        self.transactor = transactor
+        self.requires_ack = requires_ack
 
     def captured(self, binding: int, document: Any):
         """Enqueue the document to be captured under the given binding.
@@ -169,14 +187,55 @@ class Task:
         self._buffer.write(b"\n")
 
     async def checkpoint(self, state: ConnectorState, merge_patch: bool = True):
-        """Emit previously-queued, captured documents followed by a checkpoint."""
-        await self._emit(
-            Response[Any, Any, ConnectorState](
-                checkpoint=response.Checkpoint(
-                    state=ConnectorStateUpdate(updated=state, mergePatch=merge_patch)
-                )
+        """Emit previously-queued, captured documents followed by a checkpoint.
+
+        When this Task's `requires_ack` is True, the call awaits Flow's
+        Acknowledge for the emitted checkpoint before returning.
+
+        Captures are at-least-once: once the buffer has been written to stdout
+        the documents may be durable, regardless of whether this coroutine
+        returns. Cancellation between the write and the ACK can therefore
+        produce a duplicate when the sender retries on the resulting failure."""
+        checkpoint = Response[Any, Any, ConnectorState](
+            checkpoint=response.Checkpoint(
+                state=ConnectorStateUpdate(updated=state, mergePatch=merge_patch)
             )
         )
+        self._buffer.write(
+            checkpoint.model_dump_json(by_alias=True, exclude_unset=True).encode()
+        )
+        self._buffer.write(b"\n")
+        self._buffer.seek(0)
+
+        if self.transactor is None:
+            # No Transactor configured — this connector has no ACK-requiring
+            # bindings, so checkpoints emit directly without ACK tracking.
+            assert not self.requires_ack
+
+            await emit_from_buffer(self._buffer, self._output)
+            self.reset()
+
+            return
+
+        completion: asyncio.Future[None] | None = None
+        if self.requires_ack:
+            completion = asyncio.get_running_loop().create_future()
+
+        await self.transactor.commit(self._buffer, completion)
+        self.reset()
+
+        if completion is not None:
+            try:
+                await completion
+            except asyncio.CancelledError:
+                self.log.warning(
+                    (
+                        "checkpoint cancelled after commit;"
+                        " documents may be durable but caller will see failure"
+                    ),
+                    {"task": self._name},
+                )
+                raise
 
     def reset(self):
         """Discard any captured documents, resetting to an empty state."""
@@ -205,6 +264,8 @@ class Task:
                         parent._output,
                         parent.stopping,
                         child_tg,
+                        parent.transactor,
+                        parent.requires_ack,
                     )
                     await child(t)
                 except Exception as exc:
@@ -219,12 +280,3 @@ class Task:
         task = self._tg.create_task(run_task(self))
         task.set_name(child_name)
         return task
-
-    async def _emit(self, response: Response[EndpointConfig, ResourceConfig, ConnectorState]):
-        self._buffer.write(
-            response.model_dump_json(by_alias=True, exclude_unset=True).encode()
-        )
-        self._buffer.write(b"\n")
-        self._buffer.seek(0)
-        await emit_from_buffer(self._buffer, self._output)
-        self.reset()

@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import ClassVar, Generic, TypeVar, override
+from typing import Generic, TypeVar
 from uuid import uuid4
 from pydantic import BaseModel, Field
 from estuary_cdk.capture.common import (
@@ -8,14 +8,13 @@ from estuary_cdk.capture.common import (
     BaseResourceConfig,
     Resource,
     ResourceState,
+    WebhookResourceConfig,
     open_binding,
 )
 from estuary_cdk.capture.task import Task
 from estuary_cdk.capture.webhook.match import (
     CollectionDiscriminatorSpec,
-    CollectionMatchingSpec,
     UrlDiscriminator,
-    UrlMatch,
 )
 from estuary_cdk.flow import CaptureBinding
 
@@ -39,21 +38,6 @@ class WebhookDocument(BaseDocument):
 
 
 _WebhookDocument = TypeVar("_WebhookDocument", bound=WebhookDocument)
-
-
-class WebhookResourceConfig(BaseResourceConfig):
-    PATH_POINTERS: ClassVar[list[str]] = ["/name"]
-
-    name: str = Field(description="Name of this resource")
-    match_rule: CollectionMatchingSpec = Field(
-        default_factory=lambda: UrlMatch(value="*"),
-        description="Matching spec for routing incoming webhooks to this collection",
-        discriminator="type",
-    )
-
-    @override
-    def path(self) -> list[str]:
-        return [self.name]
 
 
 def open_webhook_binding(
@@ -84,7 +68,7 @@ def open_webhook_binding(
         webhook_bindings = {
             idx: rsc
             for idx, (_, rsc) in enumerate(all_bindings)
-            if isinstance(rsc.initial_config, WebhookResourceConfig)
+            if rsc.is_webhook_resource
         }
         start_webhook_server(webhook_bindings, task)
 
