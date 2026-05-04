@@ -119,6 +119,7 @@ func TestIntegration(t *testing.T) {
 		runDateOverflowRegression(t, cfg)
 	})
 
+
 	// Migration test is skipped because Iceberg does not support the type
 	// migrations exercised by the test (e.g. long→string). pyiceberg rejects
 	// schema mismatches when appending files with migrated types.
@@ -277,6 +278,7 @@ func runDateOverflowRegression(t *testing.T, cfg config) {
 	)
 	require.NoError(t, err, "append-files should accept a date within Iceberg's range")
 }
+
 
 func loadTestConfig(t *testing.T) config {
 	t.Helper()
