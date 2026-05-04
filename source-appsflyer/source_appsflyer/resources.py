@@ -9,12 +9,10 @@ from estuary_cdk.capture.common import (
     Resource,
     ResourceConfig,
     ResourceState,
+    WebhookResourceConfig,
 )
 from estuary_cdk.capture.webhook.match import BodyDiscriminator
-from estuary_cdk.capture.webhook.resources import (
-    WebhookResourceConfig,
-    open_webhook_binding,
-)
+from estuary_cdk.capture.webhook.resources import open_webhook_binding
 from estuary_cdk.flow import CaptureBinding
 from estuary_cdk.http import HTTPMixin, TokenSource
 from pydantic import Field, TypeAdapter
