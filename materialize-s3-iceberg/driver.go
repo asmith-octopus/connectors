@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/iceberg-go"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	awsHttp "github.com/aws/smithy-go/transport/http"
@@ -467,15 +466,7 @@ func (d *materialization) MapType(p boilerplate.Projection, fc fieldConfig) (map
 		return mappedType{}, nil
 	}
 
-	var elementConverter boilerplate.ElementConverter
-	switch parquetTypeToIcebergType(s.DataType) {
-	case iceberg.PrimitiveTypes.TimestampTz:
-		elementConverter = clampTimestamp
-	case iceberg.PrimitiveTypes.Date:
-		elementConverter = clampDate
-	}
-
-	return mappedType{icebergType: parquetTypeToIcebergType(s.DataType)}, elementConverter
+	return mappedType{icebergType: parquetTypeToIcebergType(s.DataType)}, nil
 }
 
 func (d *materialization) Setup(ctx context.Context, is *boilerplate.InfoSchema) (string, error) {
