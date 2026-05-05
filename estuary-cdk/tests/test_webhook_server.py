@@ -1,6 +1,5 @@
 import asyncio
 import io
-import json
 import logging
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
@@ -33,7 +32,7 @@ from estuary_cdk.capture.webhook.server import (
     build_webhook_app,
     start_webhook_server,
 )
-from tests.utils import make_webhook_resource
+from tests.utils import make_webhook_resource, read_emitted_records
 
 
 class ServerContext(NamedTuple):
@@ -65,19 +64,6 @@ async def run_server(
         yield ServerContext(task, client, app)
 
 
-def _read_output(
-    task: Task,
-) -> list[dict[str, Any]]:  # pyright: ignore[reportExplicitAny]
-    _ = task._output.seek(0)  # pyright: ignore[reportPrivateUsage]
-    lines = (
-        task._output.read()  # pyright: ignore[reportPrivateUsage]
-        .decode()
-        .strip()
-        .splitlines()
-    )
-    return [json.loads(line) for line in lines if line]
-
-
 class TestWebhookHandler:
     @pytest.mark.asyncio
     async def test_successful_post(self):
@@ -94,7 +80,9 @@ class TestWebhookHandler:
             resp = await ctx.client.post("/hook", json={"data": 1})
             assert resp.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
             assert len(output) >= 1
 
             captured = output[0]["captured"]
@@ -120,7 +108,9 @@ class TestWebhookHandler:
             assert resp1.status == 200
             assert resp2.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
             captured_lines = [line for line in output if "captured" in line]
             assert len(captured_lines) >= 2
 
@@ -162,7 +152,9 @@ class TestWebhookHandler:
             assert resp.status == 200
             assert await resp.json() == {"published": 3}
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
             captured_lines = [line for line in output if "captured" in line]
             assert len(captured_lines) == 3
 
@@ -207,7 +199,9 @@ class TestWebhookHandler:
             resp = await ctx.client.post("/hook", json={"name": "hello"})
             assert resp.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
             doc = output[0]["captured"]["doc"]
             assert doc["name"] == "HELLO"
 
@@ -240,7 +234,9 @@ class TestRequestRouting:
             )
             assert resp.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
 
             first_line = output[0]
             assert isinstance(first_line, dict)
@@ -261,7 +257,9 @@ class TestRequestRouting:
             resp = await ctx.client.post("/hook", json={"event": "push"})
             assert resp.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
 
             first_line = output[0]
             assert isinstance(first_line, dict)
@@ -284,7 +282,9 @@ class TestRequestRouting:
             resp = await ctx.client.post("/foo/bar", json={"x": 1})
             assert resp.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
 
             first_line = output[0]
             assert isinstance(first_line, dict)
@@ -303,7 +303,9 @@ class TestRequestRouting:
             resp = await ctx.client.post("/something-else", json={"x": 1})
             assert resp.status == 200
 
-            output = _read_output(ctx.task)
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
 
             first_line = output[0]
             assert isinstance(first_line, dict)
@@ -360,6 +362,37 @@ class TestWebhookAckBlocking:
             resp = await asyncio.wait_for(request_task, timeout=1.0)
             assert resp.status == 200
             assert await resp.json() == {"published": 1}
+
+
+class TestPerBindingTasks:
+    """
+    Verify the per-binding-Task structure: each binding owns its own buffer + lock,
+    so cross-binding requests do not serialize on a global lock and same-binding requests
+    cannot corrupt each other's buffer.
+    """
+
+    @pytest.mark.asyncio
+    async def test_array_body_splits_across_bindings(self):
+        rsc_a = make_webhook_resource("a", match_rule=BodyMatch(key="kind", value="a"))
+        rsc_b = make_webhook_resource("b", match_rule=BodyMatch(key="kind", value="b"))
+
+        async with run_server({0: rsc_a, 1: rsc_b}) as ctx:
+            resp = await ctx.client.post("/hook", json=[{"kind": "a"}, {"kind": "b"}])
+            assert resp.status == 200
+            assert await resp.json() == {"published": 2}
+
+            output = read_emitted_records(
+                ctx.task._output  # pyright: ignore[reportPrivateUsage]
+            )
+            captured_bindings = sorted(
+                line["captured"]["binding"] for line in output if "captured" in line
+            )
+            assert captured_bindings == [0, 1]
+
+            # One checkpoint per touched binding — independent buffers each
+            # emit their own checkpoint rather than sharing one.
+            checkpoint_lines = [line for line in output if "checkpoint" in line]
+            assert len(checkpoint_lines) == 2
 
 
 class TestWebhookServerLifecycle:

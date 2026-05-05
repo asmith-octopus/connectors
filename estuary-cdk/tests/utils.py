@@ -1,3 +1,6 @@
+import json
+from typing import Any, BinaryIO
+
 from estuary_cdk.capture.common import (
     Resource,
     ResourceConfig,
@@ -9,6 +12,16 @@ from estuary_cdk.capture.webhook.resources import (
     WebhookDocument,
     open_webhook_binding,
 )
+
+
+def read_emitted_records(output: BinaryIO) -> list[dict[str, Any]]:
+    """Rewind `output` and parse the JSON-lines a Task has emitted to it."""
+    _ = output.seek(0)
+    return [
+        json.loads(line)
+        for line in output.read().decode().splitlines()
+        if line
+    ]
 
 
 def make_webhook_resource(

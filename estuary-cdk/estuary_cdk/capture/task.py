@@ -3,7 +3,7 @@ import base64
 import decimal
 import tempfile
 import traceback
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from logging import Logger
 from typing import Any, BinaryIO, Callable, Generic
@@ -280,3 +280,62 @@ class Task:
         task = self._tg.create_task(run_task(self))
         task.set_name(child_name)
         return task
+
+
+class ConcurrentTask:
+    """Webhook-handler counterpart to Task. Owns its own buffer + lock and
+    exposes only emit(): captured() and checkpoint() are intentionally not
+    part of this type's API because they cannot be called safely from
+    multiple coroutines on the same instance.
+
+    Each webhook binding owns its own ConcurrentTask, so concurrency on a
+    single instance only arises when multiple in-flight requests resolve
+    to the same binding.
+    """
+
+    def __init__(
+        self,
+        log: Logger,
+        connector_status: ConnectorStatus,
+        name: str,
+        output: BinaryIO,
+        stopping: Task.Stopping,
+        tg: asyncio.TaskGroup,
+        transactor: Transactor | None = None,
+        requires_ack: bool = False,
+    ):
+        self._task: Task = Task(
+            log=log,
+            connector_status=connector_status,
+            name=name,
+            output=output,
+            stopping=stopping,
+            tg=tg,
+            transactor=transactor,
+            requires_ack=requires_ack,
+        )
+        self._log: Logger = log
+        self._name: str = name
+        self._emit_lock: asyncio.Lock = asyncio.Lock()
+
+    async def emit(
+        self,
+        binding: int,
+        docs: Iterable[Any],
+        state: ConnectorState,
+    ) -> None:
+        """Capture `docs` and write a checkpoint atomically. Concurrent emit()
+        calls on the same instance are serialized by an internal lock."""
+
+        async with self._emit_lock:
+            try:
+                for doc in docs:
+                    self._task.captured(binding, doc)
+                await self._task.checkpoint(state=state)
+            except Exception as exc:
+                self._log.error(
+                    "ConcurrentTask emit failed; resetting partial buffer",
+                    {"task": self._name, "binding": binding, "error": str(exc)},
+                )
+                self._task.reset()
+                raise
