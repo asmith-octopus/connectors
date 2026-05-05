@@ -107,8 +107,7 @@ func TestIntegration(t *testing.T) {
 
 
 	// Migration test is skipped because Iceberg does not support the type
-	// migrations exercised by the test (e.g. long→string). pyiceberg rejects
-	// schema mismatches when appending files with migrated types.
+	// migrations exercised by the test (e.g. long→string).
 	//t.Run("migrate", func(t *testing.T) {
 	//	boilerplate.RunMigrationTest(t, newMaterialization, "testdata/migrate.flow.yaml", makeResourceFn, nil)
 	//})
@@ -121,9 +120,8 @@ func TestIntegration(t *testing.T) {
 // `datetime`, which is bounded at year 9999, even though Iceberg's
 // int64-micros encoding can represent ~±292,277 years from epoch.
 //
-// On the iceberg-go path the same value should round-trip without crashing,
-// since stats are read as plain int64 micros and never pass through Python
-// `datetime`.
+// "9999-12-31T23:59:59-14:00" normalizes to UTC year 10000. With iceberg-go
+// the value round-trips as a plain int64 micros without crashing.
 func runTimestampOverflowRegression(t *testing.T, cfg config) {
 	ctx := context.Background()
 
@@ -162,16 +160,13 @@ func runTimestampOverflowRegression(t *testing.T, cfg config) {
 	)
 	require.NoError(t, err)
 
-	// "9999-12-31T23:59:59-14:00" normalizes to UTC year 10000.
 	parquetPath := filepath.Join(t.TempDir(), "data.parquet")
 	parquetFile, err := os.Create(parquetPath)
 	require.NoError(t, err)
 	pqw := writer.NewParquetWriter(parquetFile, writer.ParquetSchema{
 		{Name: "ts", DataType: writer.LogicalTypeTimestamp, Required: false},
 	}, writer.WithParquetCompression(writer.Snappy))
-	clamped, err := clampTimestamp("9999-12-31T23:59:59-14:00")
-	require.NoError(t, err)
-	require.NoError(t, pqw.Write([]any{clamped}))
+	require.NoError(t, pqw.Write([]any{"9999-12-31T23:59:59-14:00"}))
 	require.NoError(t, pqw.Close())
 
 	s3Path := strings.TrimSuffix(tblLocation, "/") + "/data/" + uuid.New().String() + ".parquet"
@@ -194,8 +189,6 @@ func runTimestampOverflowRegression(t *testing.T, cfg config) {
 	})
 	require.NoError(t, err)
 
-	// Regression assertion: a value Iceberg's spec admits must not crash
-	// the append. On the prior pyiceberg path this raised OverflowError.
 	require.NoError(t, cat.appendFiles(ctx,
 		"acmeCo/tests/regression",
 		tableIdent,
@@ -205,11 +198,9 @@ func runTimestampOverflowRegression(t *testing.T, cfg config) {
 	))
 }
 
-// runDateOverflowRegression is the date analog of
-// runTimestampOverflowRegression. Parquet DATE is INT32 days-since-epoch;
-// year > 9999 fits the spec but overflows pyarrow's Date32Scalar.as_py.
-// getDateVal rejects > 4-digit years at parse time today, so the failure
-// surfaces earlier than the pyiceberg call.
+// runDateOverflowRegression is the date analog of runTimestampOverflowRegression.
+// Parquet DATE is INT32 days-since-epoch; year > 9999 fits the Iceberg spec and
+// is now handled correctly by the writer's date parser.
 func runDateOverflowRegression(t *testing.T, cfg config) {
 	ctx := context.Background()
 
@@ -254,9 +245,7 @@ func runDateOverflowRegression(t *testing.T, cfg config) {
 	pqw := writer.NewParquetWriter(parquetFile, writer.ParquetSchema{
 		{Name: "d", DataType: writer.LogicalTypeDate, Required: false},
 	}, writer.WithParquetCompression(writer.Snappy))
-	clamped, err := clampDate("10000-01-01")
-	require.NoError(t, err)
-	require.NoError(t, pqw.Write([]any{clamped}))
+	require.NoError(t, pqw.Write([]any{"10000-01-01"}))
 	require.NoError(t, pqw.Close())
 
 	s3Path := strings.TrimSuffix(tblLocation, "/") + "/data/" + uuid.New().String() + ".parquet"
